@@ -10,12 +10,15 @@ import pytest
 import pytest_asyncio
 
 from agent.compaction.context_accounting import capture_usage_anchor
-from gateway.config import GatewayConfig
+from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.platforms.base import MessageEvent
 from gateway.run import GatewayRunner
+from gateway.session import SessionSource
 from gateway.session_authority import initialize_session_authority
 from gateway.session_controls import AuthorityConnection
 from gateway.session_transcript import TranscriptReadError
 from persistence.workers.vocabulary import USAGE_ANCHOR_MODEL_CONFIG_KEY
+from tests.fakes.fake_llm_provider import FakeLLMServer, Text
 from tests.fixtures.storage_read import session_row, transcript_rows
 from tests.fixtures.storage_seed import seed_messages
 from tests.waiting import async_wait_until
@@ -108,3 +111,28 @@ async def test_an_undo_leaves_no_count_from_before_it(reopened, monkeypatch):
 
     monkeypatch.setattr("gateway.session.SessionStore.load_transcript", unreadable)
     assert " 0 / 200,000 (0%)" in (await call("slash.exec", session_id=sid, command="status"))["output"]
+
+
+@pytest.mark.asyncio
+async def test_chat_app_shows_the_stored_count_after_real_turns(tmp_path, monkeypatch):
+    """The gateway itself writes the bookkeeping row and captures the count, over two Telegram turns."""
+    with FakeLLMServer([Text("first", prompt_tokens=50_000), Text("second", prompt_tokens=PRICED)]) as server:
+        (tmp_path / "config.yaml").write_text(
+            f'model: {{default: fake-model, provider: custom, base_url: "{server.base_url}", api_key: k, '
+            "context_length: 200000}\n", encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setenv("GATEWAY_ALLOW_ALL_USERS", "true")
+        monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+        runner = GatewayRunner(GatewayConfig(
+            sessions_dir=tmp_path / "sessions", platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="t")}))
+        source = SessionSource(platform=Platform.TELEGRAM, chat_id="c1", user_id="human", chat_type="dm")
+        for i in range(2):
+            await runner._handle_message(MessageEvent(text=f"question {i}", source=source, message_id=str(i)))
+    # As after a restart: no agent in memory, no count on the routing entry.
+    monkeypatch.setattr(GatewayRunner, "_cached_agent_for", lambda self, key, **_kw: None)
+    monkeypatch.setattr(GatewayRunner, "_resident_agent_for", lambda self, key, **_kw: None)
+    entry = runner.session_store.get_or_create_session(source)
+    runner.session_store.update_session(entry.session_key, last_prompt_tokens=0)
+    for command in ("context", "usage", "status"):
+        output = await getattr(runner, f"_handle_{command}_command")(MessageEvent(text=f"/{command}", source=source))
+        assert "~64,0" in output, (command, output)
